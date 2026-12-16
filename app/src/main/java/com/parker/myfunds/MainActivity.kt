@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -43,7 +44,7 @@ data class Tx(val id:String=UUID.randomUUID().toString(),val title:String,val am
 data class Budget(val id:String=UUID.randomUUID().toString(),val category:String,val limit:Double)
 data class Goal(val id:String=UUID.randomUUID().toString(),val name:String,val target:Double,val saved:Double=0.0)
 data class Wallet(val tx:List<Tx> = emptyList(),val budgets:List<Budget> = emptyList(),val goals:List<Goal> = emptyList())
-data class Account(val token:String,val uid:String,val email:String,val name:String)
+data class Account(val token:String,val uid:String,val email:String,val name:String,val refreshToken:String="",val expiresAt:Long=0L)
 
 private fun Wallet.json()=JSONObject().put("transactions",JSONArray().also{a->tx.forEach{a.put(JSONObject().put("id",it.id).put("title",it.title).put("amount",it.amount).put("type",it.type).put("category",it.category).put("date",it.date))}}).put("budgets",JSONArray().also{a->budgets.forEach{a.put(JSONObject().put("id",it.id).put("category",it.category).put("limit",it.limit))}}).put("goals",JSONArray().also{a->goals.forEach{a.put(JSONObject().put("id",it.id).put("name",it.name).put("target",it.target).put("saved",it.saved))}})
 private fun JSONObject.wallet():Wallet {
@@ -68,38 +69,103 @@ private suspend fun authenticate(email:String,password:String,signup:Boolean,nam
  if(signup)body.put("data",JSONObject().put("full_name",name))
  val j=JSONObject(api(path,"POST",body=body));val u=j.optJSONObject("user")?:throw Exception("Account response missing")
  val token=j.optString("access_token");if(token.isBlank())throw Exception("Account created. Confirm your email if required, then sign in.")
- return Account(token,u.optString("id"),email,name.ifBlank{email.substringBefore("@")})
+ return Account(token,u.optString("id"),email,name.ifBlank{email.substringBefore("@")},j.optString("refresh_token"),System.currentTimeMillis()/1000+j.optLong("expires_in",3600))
 }
-private suspend fun download(a:Account):Wallet {val rows=JSONArray(api("/rest/v1/user_data?select=data&user_id=eq."+a.uid+"&limit=1",token=a.token));return if(rows.length()==0)Wallet() else rows.getJSONObject(0).optJSONObject("data")?.wallet()?:Wallet()}
-private suspend fun upload(a:Account,w:Wallet){val row=JSONObject().put("user_id",a.uid).put("data",w.json()).put("updated_at",java.time.Instant.now().toString());api("/rest/v1/user_data?on_conflict=user_id","POST",a.token,JSONObject().put("user_id",a.uid).put("data",w.json()).put("updated_at",java.time.Instant.now().toString()),"resolution=merge-duplicates,return=minimal")}
+private suspend fun refreshSession(a:Account):Account {
+ if(a.expiresAt==0L || a.expiresAt>System.currentTimeMillis()/1000+90L) return a
+ if(a.refreshToken.isBlank()) throw Exception("Your session expired. Please sign in again.")
+ val j=JSONObject(api("/auth/v1/token?grant_type=refresh_token","POST",body=JSONObject().put("refresh_token",a.refreshToken)))
+ val user=j.optJSONObject("user")
+ return a.copy(token=j.getString("access_token"),refreshToken=j.optString("refresh_token",a.refreshToken),expiresAt=System.currentTimeMillis()/1000+j.optLong("expires_in",3600),uid=user?.optString("id")?.takeIf{it.isNotBlank()}?:a.uid)
+}
+private suspend fun download(a:Account):Wallet {
+ val rows=JSONArray(api("/rest/v1/user_data?select=data&user_id=eq."+a.uid+"&limit=1",token=a.token))
+ return if(rows.length()==0)Wallet() else rows.getJSONObject(0).optJSONObject("data")?.wallet()?:Wallet()
+}
+private suspend fun upload(a:Account,w:Wallet) {
+ val body=JSONObject().put("user_id",a.uid).put("data",w.json()).put("updated_at",java.time.Instant.now().toString())
+ api("/rest/v1/user_data?on_conflict=user_id","POST",a.token,body,"resolution=merge-duplicates,return=minimal")
+}
+private fun mergeWallet(remote:Wallet,local:Wallet):Wallet {
+ val tx=(remote.tx+local.tx).associateBy{it.id}.values.toList()
+ val budgets=(remote.budgets+local.budgets).associateBy{it.id}.values.toList()
+ val goals=(remote.goals+local.goals).associateBy{it.id}.values.toList()
+ return Wallet(tx,budgets,goals)
+}
 
 class MainActivity:ComponentActivity(){
  override fun onCreate(savedInstanceState:Bundle?){super.onCreate(savedInstanceState);val p=getSharedPreferences("myfunds",MODE_PRIVATE)
  setContent{App(
- load={runCatching{JSONObject(p.getString("guest","{}")!!).wallet()}.getOrDefault(Wallet())},
- save={p.edit().putString("guest",it.json().toString()).apply()},
- account={val token=p.getString("token","")?:"";if(token.isBlank())null else Account(token,p.getString("uid","")?:"",p.getString("email","")?:"",p.getString("name","")?:"")},
- store={a->if(a==null)p.edit().remove("token").remove("uid").remove("email").remove("name").apply() else p.edit().putString("token",a.token).putString("uid",a.uid).putString("email",a.email).putString("name",a.name).apply()}
+ load={val uid=p.getString("uid","")?:"";val key=if(uid.isBlank())"guest" else "wallet_$uid";runCatching{JSONObject(p.getString(key,"{}")!!).wallet()}.getOrDefault(Wallet())},
+ save={p.edit().putString("guest",it.json().toString()).putString("wallet_guest",it.json().toString()).apply()},
+ loadGuest={runCatching{JSONObject(p.getString("guest","{}")!!).wallet()}.getOrDefault(Wallet())},
+ saveCache={uid,wallet->p.edit().putString("wallet_$uid",wallet.json().toString()).apply()},
+ markPending={uid->p.edit().putBoolean("pending_$uid",true).apply()},
+ clearPending={uid->p.edit().remove("pending_$uid").apply()},
+ loadPending={uid->p.getBoolean("pending_$uid",false)},
+ clearGuest={p.edit().remove("guest").remove("wallet_guest").apply()},
+ account={val token=p.getString("token","")?:"";if(token.isBlank())null else Account(token,p.getString("uid","")?:"",p.getString("email","")?:"",p.getString("name","")?:"",p.getString("refresh","")?:"",p.getLong("expires",0L))},
+ store={a->if(a==null)p.edit().remove("token").remove("uid").remove("email").remove("name").remove("refresh").remove("expires").apply() else p.edit().putString("token",a.token).putString("uid",a.uid).putString("email",a.email).putString("name",a.name).putString("refresh",a.refreshToken).putLong("expires",a.expiresAt).apply()}
  )}}
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun App(load:()->Wallet,save:(Wallet)->Unit,account:()->Account?,store:(Account?)->Unit){
+@Composable private fun App(load:()->Wallet,save:(Wallet)->Unit,loadGuest:()->Wallet,saveCache:(String,Wallet)->Unit,markPending:(String)->Unit,clearPending:(String)->Unit,loadPending:(String)->Boolean,clearGuest:()->Unit,account:()->Account?,store:(Account?)->Unit){
  val scope=rememberCoroutineScope();var acc by remember{mutableStateOf(account())};var guest by remember{mutableStateOf(false)};var w by remember{mutableStateOf(load())}
  var tab by remember{mutableIntStateOf(0)};var mode by remember{mutableStateOf(false)};var name by remember{mutableStateOf("")};var email by remember{mutableStateOf(acc?.email?:"")};var password by remember{mutableStateOf("")}
  var message by remember{mutableStateOf("")};var busy by remember{mutableStateOf(false)};var dialog by remember{mutableStateOf("")};var edit by remember{mutableStateOf<Tx?>(null)}
  var search by remember{mutableStateOf("")};var filter by remember{mutableStateOf("All")};var period by remember{mutableStateOf("Month")};var targetGoal by remember{mutableStateOf<Goal?>(null)}
- fun update(next:Wallet){w=next;if(guest)save(next);val a=acc;if(a!=null){busy=true;scope.launch{try{upload(a,next);message="Synced to your account."}catch(e:Exception){message="Saved locally; sync failed: "+(e.message?:"network error")}finally{busy=false}}}}
- LaunchedEffect(acc?.uid){val a=acc;if(a!=null){busy=true;scope.launch{try{w=download(a);message="Your account data is ready."}catch(e:Exception){message="Could not load cloud data: "+(e.message?:"network error")}finally{busy=false}}}}
+ fun update(next:Wallet){
+ w=next
+ if(guest)save(next)
+ val a=acc
+ if(a!=null){
+  saveCache(a.uid,next);markPending(a.uid)
+  busy=true
+  scope.launch{try{val fresh=refreshSession(a);if(fresh!=a){acc=fresh;store(fresh)};upload(fresh,next);clearPending(fresh.uid);message="Saved and synced."}catch(e:Exception){message="Saved on this device. Waiting to sync: "+(e.message?:"network unavailable")}finally{busy=false}}
+ }
+}
+ LaunchedEffect(acc?.uid){
+ val initial=acc
+ if(initial!=null){
+  busy=true
+  scope.launch{
+   try{
+    val fresh=refreshSession(initial);acc=fresh;store(fresh)
+    if(loadPending(fresh.uid)){upload(fresh,w);clearPending(fresh.uid);message="Offline changes synced."}
+    else{w=download(fresh);saveCache(fresh.uid,w);message="Your account data is ready."}
+   }catch(e:Exception){message="Using saved offline data. Sync will retry: "+(e.message?:"network unavailable")}
+   finally{busy=false}
+  }
+ }
+}
+LaunchedEffect(acc?.uid){
+ while(true){
+  delay(30000)
+  val a=acc ?: break
+  if(loadPending(a.uid)){
+   try{val fresh=refreshSession(a);acc=fresh;store(fresh);upload(fresh,w);clearPending(fresh.uid);message="Offline changes synced."}
+   catch(_:Exception){message="Still offline. Your changes remain saved on this device."}
+  }
+ }
+}
  if(acc==null&&!guest){Surface(Modifier.fillMaxSize(),color=bg){Column(Modifier.fillMaxWidth().padding(24.dp).padding(top=40.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){Text("MyFunds",color=green,fontSize=32.sp,fontWeight=FontWeight.ExtraBold);Text(if(mode)"Create your account" else "Welcome back",color=fg,fontSize=25.sp,fontWeight=FontWeight.Bold);Text("Your money, in one place.",color=muted)
  if(mode)OutlinedTextField(name,{name=it},label={Text("Full name")},modifier=Modifier.fillMaxWidth())
  OutlinedTextField(email,{email=it},label={Text("Email address")},modifier=Modifier.fillMaxWidth(),singleLine=true)
  OutlinedTextField(password,{password=it},label={Text("Password (at least 8 characters)")},visualTransformation=PasswordVisualTransformation(),keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Password),modifier=Modifier.fillMaxWidth(),singleLine=true)
  if(message.isNotBlank())Text(message,color=if(message.contains("failed",true)||message.contains("could not",true))red else green,fontSize=12.sp)
- Button(enabled=!busy,onClick={if(email.isBlank()||password.length<8||(mode&&name.isBlank()))message="Please complete all fields. Password must be at least 8 characters." else {busy=true;scope.launch{try{val a=authenticate(email.trim(),password,mode,name.trim());acc=a;store(a);guest=false;message="Signed in."}catch(e:Exception){message=e.message?:"Sign-in failed"}finally{busy=false}}}},modifier=Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=green,contentColor=bg)){Text(if(busy)"Please wait…" else if(mode)"Create account" else "Sign in")}
+ Button(enabled=!busy,onClick={if(email.isBlank()||password.length<8||(mode&&name.isBlank()))message="Please complete all fields. Password must be at least 8 characters." else {busy=true;scope.launch{try{val wasGuest=guest
+ val localGuest=if(wasGuest)w else Wallet()
+ var a=authenticate(email.trim(),password,mode,name.trim())
+ a=refreshSession(a)
+ val remote=download(a)
+ val combined=if(wasGuest)mergeWallet(remote,localGuest) else remote
+ acc=a;store(a);guest=false;w=combined;saveCache(a.uid,combined)
+ if(wasGuest){upload(a,combined);clearPending(a.uid);clearGuest();message=if(mode)"Guest data transferred to your new account." else "Guest data merged with your account."}
+ else message="Signed in and loaded your account."}catch(e:Exception){message=e.message?:"Sign-in failed"}finally{busy=false}}}},modifier=Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=green,contentColor=bg)){Text(if(busy)"Please wait…" else if(mode)"Create account" else "Sign in")}
  TextButton(onClick={mode=!mode;message=""}){Text(if(mode)"Already registered? Sign in" else "Create an account",color=green)}
  if(!mode)TextButton(onClick={if(email.isBlank())message="Enter your email first." else scope.launch{try{api("/auth/v1/recover","POST",body=JSONObject().put("email",email));message="If the account exists, a reset email has been sent."}catch(e:Exception){message=e.message?:"Could not send reset email"}}}){Text("Forgot password?",color=muted)}
- HorizontalDivider(color=muted.copy(alpha=.3f));OutlinedButton(onClick={w=load();guest=true;message="Guest mode: data is stored on this device."},modifier=Modifier.fillMaxWidth()){Text("Continue as guest",color=fg)};Text("Guest data stays on this device until you create an account.",color=muted,fontSize=12.sp)
+ HorizontalDivider(color=muted.copy(alpha=.3f));OutlinedButton(onClick={w=loadGuest();guest=true;message="Guest mode: data is stored on this device."},modifier=Modifier.fillMaxWidth()){Text("Continue as guest",color=fg)};Text("Guest data stays on this device until you create an account.",color=muted,fontSize=12.sp)
  }};return}
  Scaffold(containerColor=bg,topBar={TopAppBar(title={Column{Text("MyFunds",color=fg,fontWeight=FontWeight.Bold);Text(if(guest)"Guest workspace" else acc?.name?:"Personal workspace",color=muted,fontSize=11.sp)}},actions={IconButton(onClick={tab=5}){Icon(Icons.Default.Settings,null,tint=green)}},colors=TopAppBarDefaults.topAppBarColors(containerColor=bg))},bottomBar={NavigationBar(containerColor=card){val labels=listOf("Home","Activity","Budgets","Savings","Reports");val icons=listOf(Icons.Default.Home,Icons.Default.ReceiptLong,Icons.Default.AccountBalanceWallet,Icons.Default.Savings,Icons.Default.Analytics);labels.forEachIndexed{i,l->NavigationBarItem(selected=tab==i,onClick={tab=i},icon={Icon(icons[i],null)},label={Text(l,fontSize=10.sp)},colors=NavigationBarItemDefaults.colors(selectedIconColor=green,selectedTextColor=green,indicatorColor=deep,unselectedIconColor=muted,unselectedTextColor=muted))}}}){pad->
  Column(Modifier.fillMaxSize().padding(pad).padding(horizontal=16.dp)){if(message.isNotBlank())Text(message,color=if(message.contains("failed",true)||message.contains("could not",true))red else green,fontSize=11.sp,modifier=Modifier.padding(top=5.dp))
@@ -109,7 +175,7 @@ class MainActivity:ComponentActivity(){
  2->Budgets(w,{dialog="budget"},{id->update(w.copy(budgets=w.budgets.filterNot{it.id==id}))})
  3->Savings(w,{dialog="goal"},{targetGoal=it;dialog="deposit"},{id->update(w.copy(goals=w.goals.filterNot{it.id==id}))})
  4->Reports(w,period,{period=it})
- else->Column(Modifier.fillMaxSize().padding(top=20.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){Text("Settings",color=fg,fontSize=25.sp,fontWeight=FontWeight.Bold);Panel("Account",if(guest)"Guest mode • this device only" else acc?.email?:"");if(guest)Button(onClick={guest=false;mode=true;tab=0;message="Sign up to sync your guest data. Guest copy remains saved on this device."}){Text("Create account")}else OutlinedButton(onClick={scope.launch{try{upload(acc!!,w);message="Synced successfully."}catch(e:Exception){message=e.message?:"Sync failed"}}}){Text("Sync now")};OutlinedButton(onClick={if(guest){guest=false;w=Wallet()}else{acc=null;store(null);w=Wallet()};tab=0}){Text(if(guest)"Exit guest mode" else "Sign out")};Text("Currency: Ghana cedi (GH₵)",color=muted)}
+ else->Column(Modifier.fillMaxSize().padding(top=20.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){Text("Settings",color=fg,fontSize=25.sp,fontWeight=FontWeight.Bold);Panel("Account",if(guest)"Guest mode • this device only" else acc?.email?:"");if(guest)Button(onClick={guest=false;mode=true;tab=0;message="Sign up to sync your guest data. Guest copy remains saved on this device."}){Text("Create account")}else OutlinedButton(onClick={scope.launch{try{val fresh=refreshSession(acc!!);acc=fresh;store(fresh);upload(fresh,w);clearPending(fresh.uid);message="Synced successfully."}catch(e:Exception){message=e.message?:"Sync failed"}}}){Text("Sync now")};OutlinedButton(onClick={if(guest){guest=false;w=Wallet()}else{acc=null;store(null);w=Wallet()};tab=0}){Text(if(guest)"Exit guest mode" else "Sign out")};Text("Currency: Ghana cedi (GH₵)",color=muted)}
  }}
  }
  if(dialog=="tx")TxDialog(edit,{dialog="";edit=null},{t->update(w.copy(tx=if(edit==null)w.tx+t else w.tx.map{if(it.id==t.id)t else it}));dialog="";edit=null})
