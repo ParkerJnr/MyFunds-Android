@@ -72,7 +72,7 @@ private suspend fun authenticate(email:String,password:String,signup:Boolean,nam
  return Account(token,u.optString("id"),email,name.ifBlank{email.substringBefore("@")},j.optString("refresh_token"),System.currentTimeMillis()/1000+j.optLong("expires_in",3600))
 }
 private suspend fun refreshSession(a:Account):Account {
- if(a.expiresAt==0L || a.expiresAt>System.currentTimeMillis()/1000+90L) return a
+ if((a.expiresAt==0L && a.refreshToken.isBlank()) || a.expiresAt>System.currentTimeMillis()/1000+90L) return a
  if(a.refreshToken.isBlank()) throw Exception("Your session expired. Please sign in again.")
  val j=JSONObject(api("/auth/v1/token?grant_type=refresh_token","POST",body=JSONObject().put("refresh_token",a.refreshToken)))
  val user=j.optJSONObject("user")
